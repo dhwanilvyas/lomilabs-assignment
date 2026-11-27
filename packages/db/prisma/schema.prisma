@@ -1,0 +1,179 @@
+// Postgres is the system of record. Redis only ever holds a pointer
+// ({ versionId }) to work that this schema already describes.
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x", "linux-musl-arm64-openssl-3.0.x", "debian-openssl-3.0.x", "linux-arm64-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum VersionStatus {
+  queued
+  extracting
+  extracted
+  failed
+}
+
+enum ChangeKind {
+  new
+  unchanged
+  changed
+}
+
+enum ReviewAction {
+  approve
+  correct
+}
+
+enum ValueSource {
+  llm
+  reviewer
+}
+
+/// Document types and their fields are data (seeded from fixtures/expected-fields.json).
+model DocumentType {
+  name      String     @id
+  /// FieldSpec[] — validated with @lomi/core fieldSpecsSchema on read
+  fields    Json
+  createdAt DateTime   @default(now()) @map("created_at")
+  updatedAt DateTime   @updatedAt @map("updated_at")
+  documents Document[]
+
+  @@map("document_types")
+}
+
+model Document {
+  id        String            @id @default(cuid())
+  typeName  String            @map("type_name")
+  type      DocumentType      @relation(fields: [typeName], references: [name])
+  title     String
+  /// FieldSpec[] added by reviewers for this document only; merged into the type's fields for every extraction
+  extraFields Json            @default("[]") @map("extra_fields")
+  createdAt DateTime          @default(now()) @map("created_at")
+  updatedAt DateTime          @updatedAt @map("updated_at")
+  versions  DocumentVersion[]
+
+  @@map("documents")
+}
+
+/// One uploaded PDF. The highest versionNumber is the document's current version.
+model DocumentVersion {
+  id                  String            @id @default(cuid())
+  documentId          String            @map("document_id")
+  document            Document          @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  versionNumber       Int               @map("version_number")
+  /// document type this version was (or will be) extracted as — changing a document's type creates a new version
+  typeName            String            @map("type_name")
+  fileName            String            @map("file_name")
+  /// PDFs are small; keeping bytes in Postgres means one store to back up and
+  /// nothing to orphan. At scale this becomes an object-storage key.
+  pdf                 Bytes
+  sha256              String
+  status              VersionStatus     @default(queued)
+  error               String?
+  /// number of extraction claims (incremented on every claim)
+  attempts            Int               @default(0)
+  /// fencing token of the worker currently holding the version
+  claimToken          String?           @map("claim_token")
+  /// a claim is valid until this time; heartbeats extend it
+  leaseUntil          DateTime?         @map("lease_until")
+  /// text exactly as the LLM saw it; evidence offsets index into it
+  parsedText          String?           @map("parsed_text")
+  /// TextLayout (@lomi/core) — item boxes keyed by parsedText offsets
+  textLayout          Json?             @map("text_layout")
+  /// snapshot of the type's FieldSpec[] used for this extraction
+  fieldSpecs          Json?             @map("field_specs")
+  /// id of the HTTP request that last queued this version (upload, retype, retry) — correlates api and worker logs
+  requestId           String?           @map("request_id")
+  /// the model's verdict on whether the PDF is the requested type: { matches, detectedType, reason }
+  typeCheck           Json?             @map("type_check")
+  /// the extracted version carry-over compared against
+  comparedToVersionId String?           @map("compared_to_version_id")
+  comparedToVersion   DocumentVersion?  @relation("ComparedTo", fields: [comparedToVersionId], references: [id])
+  comparedFrom        DocumentVersion[] @relation("ComparedTo")
+  createdAt           DateTime          @default(now()) @map("created_at")
+  extractedAt         DateTime?         @map("extracted_at")
+  values              ExtractedValue[]
+  runs                ExtractionRun[]
+
+  @@unique([documentId, versionNumber])
+  @@index([status])
+  @@map("document_versions")
+}
+
+/// One attempt to extract a version: the prompt and raw LLM output, for debugging.
+model ExtractionRun {
+  id          String          @id @default(cuid())
+  versionId   String          @map("version_id")
+  version     DocumentVersion @relation(fields: [versionId], references: [id], onDelete: Cascade)
+  attempt     Int
+  model       String
+  prompt      String
+  rawResponse String?         @map("raw_response")
+  error       String?
+  startedAt   DateTime        @default(now()) @map("started_at")
+  finishedAt  DateTime?       @map("finished_at")
+
+  @@index([versionId])
+  @@map("extraction_runs")
+}
+
+/// One field of one version. A gap is a row with value = null and a gapReason.
+model ExtractedValue {
+  id               String           @id @default(cuid())
+  versionId        String           @map("version_id")
+  version          DocumentVersion  @relation(fields: [versionId], references: [id], onDelete: Cascade)
+  field            String
+  fieldType        String           @map("field_type")
+  /// verbatim from parsedText (never the LLM's own string)
+  value            String?
+  normalizedValue  String?          @map("normalized_value")
+  evidence         String?
+  evidenceStart    Int?             @map("evidence_start")
+  evidenceEnd      Int?             @map("evidence_end")
+  valueStart       Int?             @map("value_start")
+  valueEnd         Int?             @map("value_end")
+  /// normalized line(s) containing the value — the carry-over comparison key
+  anchor           String?
+  gapReason        String?          @map("gap_reason")
+  rejectedValue    String?          @map("rejected_value")
+  rejectedEvidence String?          @map("rejected_evidence")
+  /// same field on the version carry-over compared against
+  previousValueId  String?          @map("previous_value_id")
+  previousValue    ExtractedValue?  @relation("PreviousValue", fields: [previousValueId], references: [id])
+  nextValues       ExtractedValue[] @relation("PreviousValue")
+  changeKind       ChangeKind       @default(new) @map("change_kind")
+  /// `reviewer` = defined by selecting text on the PDF, not extracted by the model
+  source           ValueSource      @default(llm)
+  matchesPrevious  Boolean          @default(false) @map("matches_previous")
+  createdAt        DateTime         @default(now()) @map("created_at")
+  reviews          Review[]
+
+  /// the idempotency backstop: one value per field per version, however many times extraction runs
+  @@unique([versionId, field])
+  @@map("extracted_values")
+}
+
+/// Append-only. The latest review of a value is its current state. A
+/// correction is an annotation: the extracted value is never overwritten.
+model Review {
+  id                  String         @id @default(cuid())
+  valueId             String         @map("value_id")
+  value               ExtractedValue @relation(fields: [valueId], references: [id], onDelete: Cascade)
+  action              ReviewAction
+  correctedValue      String?        @map("corrected_value")
+  note                String?
+  reviewer            String
+  /// set when copied from the previous version by carry-over
+  carriedFromReviewId String?        @map("carried_from_review_id")
+  carriedFrom         Review?        @relation("CarriedFrom", fields: [carriedFromReviewId], references: [id])
+  carriedTo           Review[]       @relation("CarriedFrom")
+  createdAt           DateTime       @default(now()) @map("created_at")
+
+  @@index([valueId, createdAt])
+  @@map("reviews")
+}

@@ -1,0 +1,104 @@
+name: lomi-review
+
+x-backend: &backend
+  build: { context: ., target: backend }
+  image: lomi-review-backend
+  environment:
+    DATABASE_URL: postgresql://lomi:lomi@postgres:5432/lomi
+    REDIS_URL: redis://redis:6379
+    OPEN_AI_API_KEY: ${OPEN_AI_API_KEY:-}
+    OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
+    NODE_ENV: production
+    # one JSON object per line (Dozzle renders and filters the fields); "pretty" for a terminal
+    LOG_FORMAT: ${LOG_FORMAT:-json}
+    LOG_LEVEL: ${LOG_LEVEL:-info}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: lomi
+      POSTGRES_PASSWORD: lomi
+      POSTGRES_DB: lomi
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lomi -d lomi"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # one-shot: migrations + idempotent seed of fixtures v1
+  migrate:
+    <<: *backend
+    command: ["sh", "scripts/migrate-and-seed.sh"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  api:
+    <<: *backend
+    command: ["node", "apps/api/dist/main.js"]
+    ports: ["3000:3000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    <<: *backend
+    command: ["node", "apps/worker/dist/main.js"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  web:
+    build: { context: ., target: web }
+    image: lomi-review-web
+    ports: ["8080:80"]
+    depends_on:
+      api: { condition: service_healthy }
+    restart: unless-stopped
+
+  # local dev convenience only (DB browser), not part of deployments
+  adminer:
+    image: adminer:5
+    ports: ["8081:8080"]
+    environment:
+      ADMINER_DEFAULT_SERVER: postgres
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: unless-stopped
+
+  # local dev convenience only (log viewer): every container's logs in one
+  # place, JSON fields rendered; search a requestId / documentId / versionId
+  # across api + worker + web. Read-only Docker socket.
+  dozzle:
+    image: amir20/dozzle:v11
+    ports: ["127.0.0.1:8082:8080"]
+    environment:
+      DOZZLE_NO_ANALYTICS: "true"
+      DOZZLE_DISABLE_SETUP_WIZARD: "true" # local only, bound to localhost below: no login needed
+      DOZZLE_FILTER: label=com.docker.compose.project=lomi-review
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    restart: unless-stopped
+
+volumes:
+  pgdata:
