@@ -5,7 +5,7 @@ This document shows how the system is put together and how a document moves thro
 **Contents**
 
 1. [System overview](#1-system-overview)
-2. [Deployed topology](#2-deployed-topology)
+2. [Deployment topology](#2-deployment-topology)
 3. [Monorepo packages](#3-monorepo-packages)
 4. [Data model](#4-data-model)
 5. [Upload → extraction → review](#5-upload--extraction--review)
@@ -87,9 +87,9 @@ flowchart LR
 
 ---
 
-## 2. Deployed topology
+## 2. Deployment topology
 
-The reference deploy runs the same images on a managed platform. The live URL isn't recorded anywhere in the repo. Step-by-step instructions are in [DEPLOYMENT.md](DEPLOYMENT.md).
+How the same images would run on a managed platform (the submission runs locally with `docker compose`). Step-by-step instructions are in [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ```mermaid
 flowchart LR

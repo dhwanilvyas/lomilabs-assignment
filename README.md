@@ -239,7 +239,7 @@ For each field on version N against the latest **extracted** earlier version:
 
 ## Deployment
 
-The app runs on any container host. The reference deploy used Sevalla:
+Not deployed for this submission: `docker compose up` is the way to run it. The images are production-ready, and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) walks through a managed-platform setup (Sevalla as the worked example):
 
 - **Backend image** (`Dockerfile`, target `backend`), one image with three commands:
   - web process: `node apps/api/dist/main.js`

@@ -1,6 +1,6 @@
 # Deployment
 
-The system is four pieces: **Postgres**, **Redis**, one **backend image** that runs as three processes (API, worker, migrate job), and the **web app**, which is plain static files. Any container host works. This guide uses [Sevalla](https://sevalla.com) as the example because it hosts all four for about $15–20/month. All hostnames below are placeholders.
+The system is four pieces: **Postgres**, **Redis**, one **backend image** that runs as three processes (API, worker, migrate job), and the **web app**, which is plain static files. Any container host works. The submission isn't deployed; this guide is how it would be, using [Sevalla](https://sevalla.com) as the worked example because it hosts all four for about $15–20/month. All hostnames below are placeholders.
 
 ```
                  ┌──────────────────────── backend image (Dockerfile, last stage) ───┐
