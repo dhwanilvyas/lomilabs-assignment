@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { lineAnchor, locate, validateField } from "../src/evidence";
+import { lineAnchor, locate, narrowToTypedToken, validateField } from "../src/evidence";
 
 const TEXT = [
   "INVOICE",
@@ -107,5 +107,36 @@ describe("lineAnchor", () => {
     const start = TEXT.indexOf("(24)");
     const end = TEXT.indexOf("months") + 6;
     expect(lineAnchor(TEXT, start, end)).toContain("twenty-four (24) months, commencing");
+  });
+});
+
+describe("typed values returned with surrounding words", () => {
+  it("narrows a number written out in words to the digits inside it", () => {
+    const quote = "The initial term of this Lease shall be twenty-four (24) months";
+    const v = validateField(TEXT, "number", raw({ value: "twenty-four (24)", evidence: quote }));
+    expect(v.gapReason).toBeNull();
+    expect(v.value).toBe("24");
+    expect(v.normalizedValue).toBe("24");
+    expect(TEXT.slice(v.valueStart!, v.valueEnd!)).toBe("24"); // offsets point at the narrowed token
+  });
+
+  it("narrows an amount with trailing words, and a percent", () => {
+    expect(narrowToTypedToken("money", "$2,350.00 per month")).toMatchObject({ start: 0, text: "$2,350.00", normalized: "2350.00" });
+    expect(narrowToTypedToken("percent", "about 4.2% this quarter")).toMatchObject({ text: "4.2%", normalized: "4.2" });
+    expect(narrowToTypedToken("number", "24, renewable")).toMatchObject({ text: "24" });
+  });
+
+  it("refuses to guess: no token, several different tokens, or a bare number for money", () => {
+    expect(narrowToTypedToken("number", "twenty-four")).toBeNull();
+    expect(narrowToTypedToken("number", "between 12 and 24")).toBeNull();
+    expect(narrowToTypedToken("money", "Net 60")).toBeNull();
+    expect(narrowToTypedToken("percent", "4.2 points")).toBeNull();
+    expect(narrowToTypedToken("date", "on March 1, 2025 sharp")).toBeNull();
+  });
+
+  it("still reports a value that can't be read as its type", () => {
+    const v = validateField(TEXT, "number", raw({ value: "twenty-four", evidence: "shall be twenty-four (24)" }));
+    expect(v.value).toBeNull();
+    expect(v.gapReason).toBe('"twenty-four" can\'t be read as a number.');
   });
 });

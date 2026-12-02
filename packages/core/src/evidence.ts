@@ -76,6 +76,33 @@ function gap(field: string, reason: string, raw?: RawFieldResult): ValidatedFiel
   };
 }
 
+/**
+ * Candidate tokens of each type inside a longer value. Money needs a currency
+ * marker and percent a % sign, so a bare number ("Net 60") never becomes an
+ * amount; dates are left strict.
+ */
+const TYPED_TOKENS: Partial<Record<FieldType, RegExp>> = {
+  number: /-?\d(?:[\d,]*\d)?(?:\.\d+)?/g,
+  percent: /-?\d(?:[\d,]*\d)?(?:\.\d+)?\s*%/g,
+  money: /(?:[$€£¥₹]\s*-?\d(?:[\d,]*\d)?(?:\.\d+)?|-?\d(?:[\d,]*\d)?(?:\.\d+)?\s*(?:USD|EUR|GBP|INR|CAD|AUD)\b)/g,
+};
+
+/**
+ * A typed value the model returned with surrounding words ("twenty-four (24)",
+ * "$2,350.00 per month") is narrowed to the single token of that type inside
+ * it. Still verbatim: the token is a slice of the same document text. If the
+ * value holds no such token, or several different ones, nothing is guessed.
+ */
+export function narrowToTypedToken(type: FieldType, value: string): { start: number; text: string; normalized: string } | null {
+  const re = TYPED_TOKENS[type];
+  if (!re) return null;
+  const hits = [...value.matchAll(re)]
+    .map((m) => ({ start: m.index!, text: m[0], normalized: normalizeValue(type, m[0]) }))
+    .filter((h): h is { start: number; text: string; normalized: string } => h.normalized !== null);
+  if (hits.length === 0 || new Set(hits.map((h) => h.normalized)).size !== 1) return null;
+  return hits[0]!;
+}
+
 /** Normalized text of the full line(s) covering [start, end). */
 export function lineAnchor(text: string, start: number, end: number): string {
   const lineStart = text.lastIndexOf("\n", start - 1) + 1;
@@ -109,10 +136,16 @@ export function validateField(parsedText: string, type: FieldType, raw: RawField
   if (!val) {
     return gap(field, "The value does not appear inside its evidence quote.", raw);
   }
-  const value = parsedText.slice(val.start, val.end);
-  const normalizedValue = normalizeValue(type, value);
+  let value = parsedText.slice(val.start, val.end);
+  let normalizedValue = normalizeValue(type, value);
   if (normalizedValue === null) {
-    return gap(field, `"${normalizeText(value)}" can't be read as a ${type}.`, raw);
+    // e.g. "twenty-four (24)" for a number: keep the one typed token inside it
+    const narrowed = narrowToTypedToken(type, value);
+    if (!narrowed) return gap(field, `"${normalizeText(value)}" can't be read as a ${type}.`, raw);
+    val.start += narrowed.start;
+    val.end = val.start + narrowed.text.length;
+    value = narrowed.text;
+    normalizedValue = narrowed.normalized;
   }
   return {
     field,

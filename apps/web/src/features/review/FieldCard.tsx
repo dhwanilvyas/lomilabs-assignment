@@ -140,7 +140,7 @@ export function FieldCard({ documentId, value: v, reviewable }: Props) {
               <TriangleAlert className="mt-px size-3 shrink-0 text-changed" />
               <span>
                 The model suggested <span className="font-medium text-foreground">“{v.rejectedValue}”</span>
-                {v.rejectedEvidence && <> quoting “{v.rejectedEvidence}”</>} — rejected because it isn't backed by the document text.
+                {v.rejectedEvidence && <> quoting “{v.rejectedEvidence}”</>}. It wasn't kept, for the reason above.
               </span>
             </div>
           )}

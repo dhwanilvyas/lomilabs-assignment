@@ -35,6 +35,7 @@ const SYSTEM = `You extract field values from a business document for a human re
 Rules:
 - Use ONLY the document text. Never guess, infer, compute, or use outside knowledge.
 - "value" must be copied exactly as it is written in the document (same characters, formatting, currency symbols), not reformatted.
+- For date, money, number and percent fields, "value" is only that date, amount or number as written (e.g. "24" from "twenty-four (24) months", "$2,350.00" from "$2,350.00 per month"), still copied exactly.
 - "evidence" must be an exact, contiguous quote copied character-for-character from the document that contains the value. Prefer the full line the value is on, including its label (e.g. "Total Due: $1,234.00"). Do not paraphrase, fix typos, or join text from different places.
 - If the document does not state a field, set found=false, value=null, evidence=null, and give a short reason. A missing field is a correct answer; a guessed one is not.
 - If several candidates exist, choose the one the field name most directly describes (e.g. the final total, not a subtotal) and mention the ambiguity in "reason".
