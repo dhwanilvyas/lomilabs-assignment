@@ -75,6 +75,12 @@ services:
     depends_on:
       api: { condition: service_healthy }
     restart: unless-stopped
+    healthcheck:
+      # through nginx to the API, so "healthy" means the whole path works
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/api/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
   # local dev convenience only (DB browser), not part of deployments
   adminer:
@@ -99,6 +105,29 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     restart: unless-stopped
+
+  # one-shot: prints where everything is once the app is reachable
+  ready:
+    image: busybox:1.37
+    depends_on:
+      web: { condition: service_healthy }
+    restart: "no"
+    command:
+      - sh
+      - -c
+      - |
+        cat <<'BANNER'
+
+        ┌──────────────────────────────────────────────┐
+        │  Lomi Review is up                           │
+        │                                              │
+        │  App            http://localhost:8080        │
+        │  API            http://localhost:3000        │
+        │  Logs (Dozzle)  http://localhost:8082        │
+        │  DB (Adminer)   http://localhost:8081        │
+        └──────────────────────────────────────────────┘
+
+        BANNER
 
 volumes:
   pgdata:

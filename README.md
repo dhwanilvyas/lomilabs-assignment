@@ -2,7 +2,7 @@
 
 PDFs come in, an LLM extracts typed values with a verbatim evidence quote for each, and a reviewer approves or corrects every value next to its highlighted source in the document. When a revised PDF arrives, reviews whose evidence didn't change carry over. Only what actually changed comes back for review.
 
-The original brief is in [docs/ASSIGNMENT.md](docs/ASSIGNMENT.md). Diagrams of every moving part (system, data model, sequences, state machine, carry-over, recovery, logging) are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+The brief is in [docs/ASSIGNMENT.md](docs/ASSIGNMENT.md). Diagrams of every moving part (system, data model, request flow, state machine, evidence validation, carry-over, recovery, logging) are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -13,35 +13,29 @@ cp .env.example .env          # set OPEN_AI_API_KEY
 docker compose up             # postgres, redis, migrate+seed, api, worker, web
 ```
 
+When the app is reachable end to end, the `ready` service prints a box with the URLs below. With `docker compose up -d`, see it with `docker compose logs ready`.
+
 | What | Where |
 |---|---|
 | Web app | http://localhost:8080 |
-| API | http://localhost:3000 (also proxied at `localhost:8080/api`) |
-| Postgres / Redis | `localhost:5432` (lomi/lomi) / `localhost:6379` |
-| DB browser (Adminer) | http://localhost:8081 — System: PostgreSQL, Server: postgres, User/Password/Database: lomi |
-| Log viewer (Dozzle) | http://localhost:8082 — expand **lomi-review**, open the merged view, ⌘/Ctrl-F a `requestId` / `documentId` / `versionId` |
+| API | http://localhost:3000 (also at `localhost:8080/api`) |
+| DB browser (Adminer) | http://localhost:8081 (server `postgres`, user/password/db `lomi`) |
+| Logs (Dozzle) | http://localhost:8082 (merged view; search a `requestId`, `documentId` or `versionId`) |
 
-The `migrate` one-shot service applies migrations and seeds **version 1** of the three fixture documents. The worker extracts them within a few seconds.
+`migrate` applies migrations and seeds **version 1** of the three fixture documents; the worker extracts them within seconds.
 
 **What to click first**
 
-1. Open **Invoice — Meridian Office Supplies**. Values are on the left in tabs (**To review · Approved · Corrected · Carried over**) and the PDF is on the right, with every extracted value highlighted. Clicking anywhere on a card scrolls to its highlight, and clicking a highlight opens its tab and scrolls to its card. Keyboard: ↑/↓ move, ←/→ switch tabs, A approve, F fix. After each review the next field is selected.
-2. Approve a few values and correct one (for example, the vendor name, with a note).
-3. Click **New version** and upload `fixtures/documents/invoice-001.v2.pdf`.
-4. Once v2 is extracted, only **due date** and **total amount** are in **To review**, each shown with its v1 value and review. Everything else is in **Carried over** (badge: *from v1*). The version dropdown still shows v1, read-only.
-
-Also try the **market report**: *median household income* isn't in the document, so it's a **gap** with the model's reason, not a guess.
-
-To see the wrong-type flow, upload `fixtures/documents/lab-report-001.pdf` (a synthetic blood-test report, not seeded) **as an invoice**. It's flagged as "looks like a lab report". Invoice fields don't apply to a lab report, so instead of approve/fix cards the panel asks to resolve the type: **Re-extract as another type**, or **It is an invoice, review it** to overrule the model. The API also refuses reviews until then (409). The type can only be changed from there, or from the "most fields weren't found" hint; a correctly identified document has no reason to change type.
-
-**Following a request through the logs.** api, worker and nginx all write one JSON object per line, sharing `requestId`, `documentId`, `versionId` and `runId`. The SPA sends an `x-request-id` with every call, the API stores it on the version it queues and passes it in the job, and the worker logs each step under it: `pdf.parsed`, `llm.completed` (latency), `fields.validated` (gaps, rejected quotes), `extraction.persisted` (carried over / changed). Even a job the reconciler re-creates after a `FLUSHALL` keeps it. Error toasts show it as `Ref: …`. Search for it in Dozzle and the whole upload reads top to bottom across containers. The event list is in [docs/ARCHITECTURE.md §11](docs/ARCHITECTURE.md#11-observability-following-one-request).
+1. Open the invoice. Approve a value, correct another (with a note), and look at the gap on the market report.
+2. Upload `fixtures/documents/invoice-001.v2.pdf` as a **New version**. Only due date and total amount come back to review; the rest are in **Carried over**.
+3. Optional: upload `fixtures/documents/lab-report-001.pdf` as an invoice to see the wrong-type flow.
 
 **Local development** (Node ≥ 22.12, pnpm 11)
 
 ```sh
 pnpm i
 pnpm infra                    # postgres + redis only
-pnpm turbo build test         # builds everything, runs all tests
+pnpm turbo build lint typecheck test   # the CI gate (tests need Docker: testcontainers)
 pnpm --filter @lomi/db migrate:deploy && pnpm db:seed   # needs DATABASE_URL (packages/db/.env)
 pnpm dev                      # api :3000, worker, web :5173 (Vite proxies /api)
 ```
@@ -106,7 +100,7 @@ Nothing is ever deleted when a new version arrives: every version, its values an
 
 ## Extraction coordination: Redis vs Postgres
 
-**Postgres owns all state. Redis only holds pointers.** A job is `{ versionId }` with `jobId = versionId`, so enqueueing the same version twice while a job is waiting is a no-op.
+**Postgres owns all state. Redis only holds pointers.** A job is `{ versionId, requestId }` with `jobId = versionId`, so enqueueing the same version twice while a job is waiting is a no-op.
 
 | Step | What happens |
 |---|---|
@@ -128,19 +122,6 @@ BullMQ's own lock (15 s) and stalled check (10 s) are kept short only to speed u
 | `redis-cli FLUSHALL` + `docker compose restart` mid-extraction | Completed in **~24 s**, **no duplicate values**, no reviews lost |
 | New version uploaded while the previous version is extracting | Accepted instantly (`queued`), extracted after the predecessor, compared against it |
 | Same version processed 3× concurrently (test) | One extraction, one LLM call, 5 values |
-
----
-
-## Hallucination defense
-
-The LLM (OpenAI structured outputs, `temperature: 0`, strict JSON schema) returns `{ field, found, value, evidence, reason }` per field. `validateField` in `packages/core/src/evidence.ts` keeps a value only if **all** of these hold:
-
-1. The model says it found the field and gave both a value and an evidence quote.
-2. The **quote appears verbatim in this version's parsed text**. Matching is character-exact and case-sensitive. Whitespace runs compare equal (the PDF parser decides where line breaks go), and typographic quotes and dashes fold to ASCII. Nothing else is fuzzy.
-3. The **value appears inside its quote**, not elsewhere in the document.
-4. The value **parses as the field type** (date, money, number, percent).
-
-The stored value is **sliced from the parsed text** at the matched offsets and is never the model's own string. Anything that fails these checks becomes a **gap** (`value = null`) with a reason. For transparency, the model's rejected value and quote are stored and shown on the card. A field the model can't find is also a gap, with the model's reason.
 
 ---
 
@@ -179,78 +160,6 @@ For each field on version N against the latest **extracted** earlier version:
 
 ---
 
-## API
-
-| Method | Path | Notes |
-|---|---|---|
-| `POST` | `/documents` | multipart `file`, `type`, `title?` → `201`, status `queued` |
-| `POST` | `/documents/:id/versions` | multipart `file` → `201` new / `200` identical |
-| `GET` | `/documents` | list with current version, status, progress |
-| `GET` | `/documents/:id[?version=N]` | current (or given) version, status, values with review, previous value, highlight rects |
-| `GET` | `/documents/:id/progress` | pending / approved / corrected / carriedOver (+ gaps, matchesPrevious) |
-| `POST` | `/values/:id/review` | `{action:"approve", note?}` or `{action:"correct", value, note?}` |
-| `POST` | `/documents/:id/reviews/bulk-approve` | `{valueIds}`, pending values of the current version only |
-| `POST` | `/documents/:id/versions/:n/retry` | failed current version only |
-| `POST` | `/documents/:id/retype` | `{type}`: re-extract the current PDF as another type (new version) |
-| `POST` | `/documents/:id/confirm-type` | overrule a type-mismatch verdict on the current version, unlocking review |
-| `POST` | `/documents/:id/fields` | `{label, type, start, end, scope}`: define a field from a text selection (offsets into the current version's parsed text) |
-| `GET` | `/documents/:id/versions/:n/file` · `/runs` | the PDF; the prompts + raw LLM responses |
-| `GET` | `/document-types` · `/health` | |
-
----
-
-## Tests
-
-`pnpm turbo test` runs everything. Integration tests start throwaway Postgres + Redis with **testcontainers**, so Docker must be running.
-
-| Package | Count | Covers |
-|---|---|---|
-| `core` | 61 unit | verbatim matching (line breaks, folding, case), hallucinated or misplaced values → gaps, typed normalization, carry-over decisions, progress, highlight geometry |
-| `extraction` | 8 + 4 live | PDF parse + geometry on real fixtures, prompt/schema, response parsing. **Live** (`LIVE_LLM=1 OPEN_AI_API_KEY=… pnpm --filter @lomi/extraction test`): v1 → v2 invoice yields exactly `due_date` + `total_amount` changed, the market report's missing income is a gap, the lease term reads as 24, and a lab report uploaded as an invoice is flagged (a real invoice isn't) |
-| `worker` | 16 integration | idempotency (repeat + 3× concurrent), hallucination → gap, LLM failure → `failed` → retry, transient error → re-queued → `failed` after max attempts, lost claim discards results, expired lease recovery, live lease untouched, `FLUSHALL` recovery, per-document ordering, carry-over incl. corrections and matches-previous, type check stored, document-only fields extracted and compared |
-| `api` | 27 (integration + logging unit) | request-id echo / minting and its propagation to the version row and job, JSON logger context and levels, instant `queued` upload, validation (non-PDF, unknown type), upload survives Redis down, versions + identical re-upload, per-version file/detail, approve/correct/typed validation, gaps, 409 on superseded versions, bulk approve scoping, retry rules, type-mismatch flag, review blocked until a mismatch is resolved + confirm-type, retype (new version, same PDF), adding fields from a selection (type/document scope, typed validation, duplicates), health |
-| `web` | 7 unit | tab grouping (carried-over separate), status colours, text-selection → offsets |
-
----
-
-## Environment
-
-| Variable | Default | Used by |
-|---|---|---|
-| `DATABASE_URL` | — (required) | api, worker, migrate |
-| `REDIS_URL` | `redis://localhost:6379` | api, worker (`redis://user:pass@host:port/db` and `rediss://` supported) |
-| `OPEN_AI_API_KEY` | empty → extractions fail visibly | worker |
-| `OPENAI_MODEL` | `gpt-4.1-mini` | worker |
-| `EXTRACTION_LEASE_MS` | `20000` | worker |
-| `EXTRACTION_MAX_ATTEMPTS` | `3` | worker, reconciler |
-| `RECONCILE_INTERVAL_MS` | `10000` | worker |
-| `WORKER_CONCURRENCY` | `2` | worker |
-| `PORT` | `3000` | api |
-| `CORS_ORIGIN` | empty (same-origin only) | api (comma-separated origins) |
-| `TRUST_PROXY` | `1` | api (proxy hops, so rate limits see the client IP; `2` behind a CDN + router) |
-| `REVIEWER_NAME` | `Alex Morgan` | api (dummy user; no auth) |
-| `UPLOAD_RATE_LIMIT` | `20` | api (uploads per client IP per minute) |
-| `LOG_FORMAT` | `json` | api, worker (`pretty` for a terminal) |
-| `LOG_LEVEL` | `info` | api, worker (`debug` adds health checks, queue waits, skipped jobs) |
-| `FIXTURES_DIR` | `../../fixtures` (`/app/fixtures` in Docker) | seed |
-| `VITE_API_URL` | `/api` (same-origin) | web, at **build** time |
-
----
-
-## Deployment
-
-Not deployed for this submission: `docker compose up` is the way to run it. The images are production-ready, and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) walks through a managed-platform setup (Sevalla as the worked example):
-
-- **Backend image** (`Dockerfile`, target `backend`), one image with three commands:
-  - web process: `node apps/api/dist/main.js`
-  - background worker: `node apps/worker/dist/main.js`
-  - pre-deploy job: `sh scripts/migrate-and-seed.sh` (idempotent)
-- **Managed Postgres + Redis**, reached over private networking.
-- **Web** as a static site: `pnpm turbo build --filter @lomi/web`, publish `apps/web/dist` with SPA fallback to `index.html`. Build with `VITE_API_URL=<api origin>` and set the API's `CORS_ORIGIN=<site origin>`.
-- **Abuse guard for a public link**: 10 MB upload cap, 20 uploads/min per IP (600 req/min overall), and a spend cap on the OpenAI key.
-
----
-
 ## What was cut, and what's next
 
 - **Creating new document types from the UI.** Planned flow: "New type…" in the upload dialog, the model *suggests* candidate fields from the first document, the reviewer keeps/renames/retypes them, and the result becomes a type. It also completes the mismatch flow ("create a *Lab report* type from this document"). Today types are added as rows in `document_types` (or via the seed); fields can already be added to existing types from the review screen.
@@ -262,6 +171,7 @@ Not deployed for this submission: `docker compose up` is the way to run it. The 
 - **Browser e2e tests.** The UI was verified manually and with scripted headless runs, but there's no Playwright suite in CI.
 - **Per-field confidence or model disagreement signals.** A second model or a self-check pass could rank what to review first.
 - **Rate limiting** is basic per-IP throttling.
+- **Deployment.** Not deployed; `docker compose up` is the way to run it. The backend image already runs the API, worker and migrations as separate commands for a managed host.
 
 ## At 10,000 documents
 

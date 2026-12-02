@@ -5,16 +5,15 @@ This document shows how the system is put together and how a document moves thro
 **Contents**
 
 1. [System overview](#1-system-overview)
-2. [Deployment topology](#2-deployment-topology)
-3. [Monorepo packages](#3-monorepo-packages)
-4. [Data model](#4-data-model)
-5. [Upload → extraction → review](#5-upload--extraction--review)
-6. [Version lifecycle](#6-version-lifecycle)
-7. [Inside one extraction](#7-inside-one-extraction)
-8. [Carry-over decision](#8-carry-over-decision)
-9. [Failure recovery](#9-failure-recovery)
-10. [Review UI](#10-review-ui)
-11. [Observability: following one request](#11-observability-following-one-request)
+2. [Monorepo packages](#2-monorepo-packages)
+3. [Data model](#3-data-model)
+4. [Upload → extraction → review](#4-upload--extraction--review)
+5. [Version lifecycle](#5-version-lifecycle)
+6. [Inside one extraction](#6-inside-one-extraction)
+7. [Carry-over decision](#7-carry-over-decision)
+8. [Failure recovery](#8-failure-recovery)
+9. [Review UI](#9-review-ui)
+10. [Observability: following one request](#10-observability-following-one-request)
 
 ---
 
@@ -87,44 +86,7 @@ flowchart LR
 
 ---
 
-## 2. Deployment topology
-
-How the same images would run on a managed platform (the submission runs locally with `docker compose`). Step-by-step instructions are in [DEPLOYMENT.md](DEPLOYMENT.md).
-
-```mermaid
-flowchart LR
-  b([Browser]) -->|"HTTPS"| site["Static site<br/>apps/web/dist<br/>(built with VITE_API_URL)"]
-  b -->|"HTTPS + CORS<br/>x-request-id"| apiP
-
-  subgraph app["Backend application (one image, target 'backend')"]
-    pre["pre-deploy job<br/>migrate-and-seed.sh"]
-    apiP["web process<br/>node apps/api/dist/main.js"]
-    wP["background worker<br/>node apps/worker/dist/main.js"]
-  end
-
-  pg[("Managed Postgres")]
-  rd[("Managed Redis")]
-  oa{{"OpenAI"}}
-  logs["Platform log viewer<br/>(stdout JSON lines)"]
-
-  pre --> pg
-  apiP --> pg
-  apiP --> rd
-  wP --> pg
-  wP --> rd
-  wP --> oa
-  apiP -.-> logs
-  wP -.-> logs
-```
-
-Without nginx in front, the browser calls the API cross-origin:
-- `CORS_ORIGIN` allows the site's origin.
-- `x-request-id` is exposed to the browser, and preflight responses are cached for 10 minutes.
-- `TRUST_PROXY=2` lets rate limits see the real client IP behind the CDN and the platform router.
-
----
-
-## 3. Monorepo packages
+## 2. Monorepo packages
 
 This is a Turborepo + pnpm workspace. Arrows point from a package to the packages it depends on. Turbo builds dependencies first (`^build`).
 
@@ -161,7 +123,7 @@ The web app imports the same DTO types and zod schemas that the API validates ag
 
 ---
 
-## 4. Data model
+## 3. Data model
 
 ```mermaid
 erDiagram
@@ -248,9 +210,9 @@ The key invariants:
 
 ---
 
-## 5. Upload → extraction → review
+## 4. Upload → extraction → review
 
-This is the happy path for a first upload, including how the correlation id travels. A later version follows the same path; section 8 shows what changes for it.
+This is the happy path for a first upload, including how the correlation id travels. A later version follows the same path; section 7 shows what changes for it.
 
 ```mermaid
 sequenceDiagram
@@ -297,7 +259,7 @@ sequenceDiagram
 
 ---
 
-## 6. Version lifecycle
+## 5. Version lifecycle
 
 The status column is the only source of truth for where a version is. Every transition is a conditional `UPDATE`, so concurrent workers and the reconciler can't both win.
 
@@ -322,7 +284,7 @@ stateDiagram-v2
 
 ---
 
-## 7. Inside one extraction
+## 6. Inside one extraction
 
 What `ExtractionService.run` does once it holds the claim. The LLM makes only two judgement calls: which text answers each field, and whether the PDF is the requested type. Everything else is deterministic and checks what the model said against the text pdf.js produced.
 
@@ -357,7 +319,7 @@ flowchart TD
 
 ---
 
-## 8. Carry-over decision
+## 7. Carry-over decision
 
 When v(N) is extracted, each field is compared with the same field on the most recent earlier **extracted** version (`decideCarryOver` in `packages/core/src/review.ts`). Position in the document is ignored. The comparison uses the normalized line(s) containing the value plus the normalized value, so inserted paragraphs or reflowed text don't make a value count as changed.
 
@@ -379,7 +341,7 @@ Ties go to "changed". A false "changed" costs a reviewer one click, while a fals
 
 ---
 
-## 9. Failure recovery
+## 8. Failure recovery
 
 Correctness never depends on Redis or on BullMQ's own locks. Postgres leases and fencing tokens decide who is allowed to write. Redis and BullMQ only make recovery faster.
 
@@ -427,7 +389,7 @@ sequenceDiagram
 
 ---
 
-## 10. Review UI
+## 9. Review UI
 
 ```mermaid
 flowchart LR
@@ -471,7 +433,7 @@ flowchart LR
 
 ---
 
-## 11. Observability: following one request
+## 10. Observability: following one request
 
 Every log line from api, worker and nginx is a single JSON object on stdout. All three share the same correlation fields, so one search follows a document end to end.
 

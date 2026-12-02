@@ -5,7 +5,7 @@
 #   backend  → API, worker and the migrate/seed job: same image, different command
 #
 # `backend` is deliberately the LAST stage: hosts that can't pass --target
-# (e.g. Sevalla's Dockerfile builds) build the last stage, which is the one
+# (e.g. some managed platforms) build the last stage, which is the one
 # they need. BuildKit only builds the stages a target depends on.
 
 ARG NODE_IMAGE=node:24-alpine
